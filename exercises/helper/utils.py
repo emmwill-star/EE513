@@ -736,6 +736,220 @@ def raw_to_linear_rgb(imagePath: str | Path, saturationValue: float):
  		}
     return output
 
+def bilinear_demosaic(
+    bayerMosaic: np.ndarray,
+    pattern=(("B", "G"), ("G", "R")),
+) -> np.ndarray:
+    """Reconstruct RGB from a Bayer mosaic using bilinear interpolation.
+
+    pattern gives the R/G/B layout at the mosaic's top-left 2 x 2 block;
+    the default is BGGR. Each channel is interpolated only from its measured
+    samples. At frame borders, weights are renormalized over available samples.
+    Return a float64 H x W x 3 RGB array.
+    """
+    from scipy.ndimage import convolve
+
+    bayerMosaic = np.asarray(bayerMosaic)
+    if (
+        bayerMosaic.ndim != 2
+        or min(bayerMosaic.shape) < 2
+        or not np.issubdtype(bayerMosaic.dtype, np.number)
+        or np.iscomplexobj(bayerMosaic)
+    ):
+        raise ValueError("bayerMosaic must be a real numeric 2D array at least 2 x 2")
+    if not np.isfinite(bayerMosaic).all():
+        raise ValueError("bayerMosaic must contain only finite values")
+
+    pattern = np.asarray(pattern)
+    if (
+        pattern.shape != (2, 2)
+        or not np.isin(pattern, ("R", "G", "B")).all()
+        or sorted(pattern.flat) != ["B", "G", "G", "R"]
+    ):
+        raise ValueError("pattern must be a 2 x 2 Bayer layout containing R, G, G, B")
+
+    bayerMosaic = bayerMosaic.astype(np.float64, copy=False)
+    redMask = np.zeros(bayerMosaic.shape, dtype=bool)
+    greenMask = np.zeros(bayerMosaic.shape, dtype=bool)
+    blueMask = np.zeros(bayerMosaic.shape, dtype=bool)
+    redHorizontalMask = np.zeros(bayerMosaic.shape, dtype=bool)
+    redVerticalMask = np.zeros(bayerMosaic.shape, dtype=bool)
+    blueHorizontalMask = np.zeros(bayerMosaic.shape, dtype=bool)
+    blueVerticalMask = np.zeros(bayerMosaic.shape, dtype=bool)
+
+    for row, column in np.ndindex(2, 2):
+        site = (slice(row, None, 2), slice(column, None, 2))
+        channelName = pattern[row, column]
+        if channelName == "R":
+            redMask[site] = True
+        elif channelName == "B":
+            blueMask[site] = True
+        else:
+            greenMask[site] = True
+            if pattern[row, (column + 1) % 2] == "R":
+                redHorizontalMask[site] = True
+                blueVerticalMask[site] = True
+            else:
+                blueHorizontalMask[site] = True
+                redVerticalMask[site] = True
+
+    greenKernel = np.array([
+        [0, 0.25, 0],
+        [0.25, 0, 0.25],
+        [0, 0.25, 0],
+    ])
+    horizontalKernel = np.array([[0, 0, 0], [0.5, 0, 0.5], [0, 0, 0]])
+    verticalKernel = horizontalKernel.T
+    diagonalKernel = np.array([
+        [0.25, 0, 0.25],
+        [0, 0, 0],
+        [0.25, 0, 0.25],
+    ])
+
+    def interpolate(kernel, sourceMask, targetMask):
+        sourceWeights = sourceMask.astype(np.float64)
+        neighborWeights = convolve(sourceWeights, kernel, mode="constant", cval=0.0)
+        if np.any(targetMask & (neighborWeights == 0)):
+            raise ValueError("pattern and image dimensions leave pixels without channel samples")
+        weightedSamples = convolve(
+            bayerMosaic * sourceWeights,
+            kernel,
+            mode="constant",
+            cval=0.0,
+        )
+        interpolated = np.zeros_like(bayerMosaic)
+        np.divide(weightedSamples, neighborWeights, out=interpolated, where=neighborWeights > 0)
+        return interpolated
+
+    greenAtRedBlue = interpolate(greenKernel, greenMask, redMask | blueMask)
+    redAtGreenHorizontal = interpolate(horizontalKernel, redMask, redHorizontalMask)
+    redAtGreenVertical = interpolate(verticalKernel, redMask, redVerticalMask)
+    redAtBlue = interpolate(diagonalKernel, redMask, blueMask)
+    blueAtGreenHorizontal = interpolate(horizontalKernel, blueMask, blueHorizontalMask)
+    blueAtGreenVertical = interpolate(verticalKernel, blueMask, blueVerticalMask)
+    blueAtRed = interpolate(diagonalKernel, blueMask, redMask)
+
+    rgbImage = np.empty((*bayerMosaic.shape, 3), dtype=np.float64)
+    rgbImage[..., 0][redMask] = bayerMosaic[redMask]
+    rgbImage[..., 0][redHorizontalMask] = redAtGreenHorizontal[redHorizontalMask]
+    rgbImage[..., 0][redVerticalMask] = redAtGreenVertical[redVerticalMask]
+    rgbImage[..., 0][blueMask] = redAtBlue[blueMask]
+    rgbImage[..., 1][greenMask] = bayerMosaic[greenMask]
+    rgbImage[..., 1][redMask | blueMask] = greenAtRedBlue[redMask | blueMask]
+    rgbImage[..., 2][blueMask] = bayerMosaic[blueMask]
+    rgbImage[..., 2][blueHorizontalMask] = blueAtGreenHorizontal[blueHorizontalMask]
+    rgbImage[..., 2][blueVerticalMask] = blueAtGreenVertical[blueVerticalMask]
+    rgbImage[..., 2][redMask] = blueAtRed[redMask]
+
+    return rgbImage
+
+def malvar_he_cutler_demosaic(
+    bayerMosaic: np.ndarray,
+    pattern=(("B", "G"), ("G", "R")),
+) -> np.ndarray:
+    """Apply Malvar-He-Cutler corrections to a bilinear Bayer reconstruction.
+
+    pattern gives the R/G/B layout at the mosaic's top-left 2 x 2 block;
+    the default is BGGR. Eight CFA-phase masks select fixed 5 x 5 correction
+    filters. Reflection padding supplies filter support at frame borders.
+    Return a float64 H x W x 3 RGB array.
+    """
+    from scipy.ndimage import convolve
+
+    pattern = np.asarray(pattern)
+    rgbImage = bilinear_demosaic(bayerMosaic, pattern)
+    bayerMosaic = np.asarray(bayerMosaic, dtype=np.float64)
+
+    bilinearGreenKernel = np.zeros((5, 5), dtype=np.float64)
+    bilinearGreenKernel[1, 2] = 0.25
+    bilinearGreenKernel[2, 1] = 0.25
+    bilinearGreenKernel[2, 3] = 0.25
+    bilinearGreenKernel[3, 2] = 0.25
+    malvarGreenKernel = np.array([
+        [0, 0, -1, 0, 0],
+        [0, 0, 2, 0, 0],
+        [-1, 2, 4, 2, -1],
+        [0, 0, 2, 0, 0],
+        [0, 0, -1, 0, 0],
+    ], dtype=np.float64) / 8
+
+    bilinearHorizontalKernel = np.zeros((5, 5), dtype=np.float64)
+    bilinearHorizontalKernel[2, 1] = 0.5
+    bilinearHorizontalKernel[2, 3] = 0.5
+    malvarHorizontalKernel = np.array([
+        [0, 0, 0.5, 0, 0],
+        [0, -1, 0, -1, 0],
+        [-1, 4, 5, 4, -1],
+        [0, -1, 0, -1, 0],
+        [0, 0, 0.5, 0, 0],
+    ], dtype=np.float64) / 8
+
+    bilinearDiagonalKernel = np.zeros((5, 5), dtype=np.float64)
+    bilinearDiagonalKernel[1, 1] = 0.25
+    bilinearDiagonalKernel[1, 3] = 0.25
+    bilinearDiagonalKernel[3, 1] = 0.25
+    bilinearDiagonalKernel[3, 3] = 0.25
+    malvarOppositeKernel = np.array([
+        [0, 0, -1.5, 0, 0],
+        [0, 2, 0, 2, 0],
+        [-1.5, 0, 6, 0, -1.5],
+        [0, 2, 0, 2, 0],
+        [0, 0, -1.5, 0, 0],
+    ], dtype=np.float64) / 8
+
+    greenCorrectionKernel = malvarGreenKernel - bilinearGreenKernel
+    horizontalCorrectionKernel = malvarHorizontalKernel - bilinearHorizontalKernel
+    verticalCorrectionKernel = horizontalCorrectionKernel.T
+    oppositeCorrectionKernel = malvarOppositeKernel - bilinearDiagonalKernel
+
+    greenCorrection = convolve(bayerMosaic, greenCorrectionKernel, mode="reflect")
+    horizontalCorrection = convolve(
+        bayerMosaic,
+        horizontalCorrectionKernel,
+        mode="reflect",
+    )
+    verticalCorrection = convolve(
+        bayerMosaic,
+        verticalCorrectionKernel,
+        mode="reflect",
+    )
+    oppositeCorrection = convolve(bayerMosaic, oppositeCorrectionKernel, mode="reflect")
+
+    redMask = np.zeros(bayerMosaic.shape, dtype=bool)
+    blueMask = np.zeros(bayerMosaic.shape, dtype=bool)
+    redHorizontalMask = np.zeros(bayerMosaic.shape, dtype=bool)
+    redVerticalMask = np.zeros(bayerMosaic.shape, dtype=bool)
+    blueHorizontalMask = np.zeros(bayerMosaic.shape, dtype=bool)
+    blueVerticalMask = np.zeros(bayerMosaic.shape, dtype=bool)
+    for row, column in np.ndindex(2, 2):
+        siteMask = np.zeros(bayerMosaic.shape, dtype=bool)
+        siteMask[row::2, column::2] = True
+        if pattern[row, column] == "R":
+            redMask |= siteMask
+        elif pattern[row, column] == "B":
+            blueMask |= siteMask
+        elif pattern[row, (column + 1) % 2] == "R":
+            redHorizontalMask |= siteMask
+            blueVerticalMask |= siteMask
+        else:
+            blueHorizontalMask |= siteMask
+            redVerticalMask |= siteMask
+
+    correctionCases = (
+        (1, greenCorrection, redMask),
+        (1, greenCorrection, blueMask),
+        (2, oppositeCorrection, redMask),
+        (0, oppositeCorrection, blueMask),
+        (0, horizontalCorrection, redHorizontalMask),
+        (0, verticalCorrection, redVerticalMask),
+        (2, horizontalCorrection, blueHorizontalMask),
+        (2, verticalCorrection, blueVerticalMask),
+    )
+    for channelIndex, correction, siteMask in correctionCases:
+        rgbImage[..., channelIndex] += correction * siteMask
+
+    return rgbImage
+
 def plot_quarter_resolution():
     pass
 
@@ -1238,3 +1452,5 @@ def plot_flat_field_profiles(
     ax.set_title("Center-row flat-field profiles by round")
     sns.move_legend(ax, "lower center", ncol=2, fontsize=8)
     return ax, profiles
+
+## Exercise 5

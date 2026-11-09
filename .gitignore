@@ -63,6 +63,13 @@ exercises/05_assignment/images/*.jpeg
 exercises/05_assignment/05_main.pdf
 exercises/05_assignment/05_main.tex
 
+# Assignments 
+exercises/06_assignment/images/*.png
+exercises/06_assignment/images/*.dng
+exercises/06_assignment/images/*.jpeg
+exercises/06_assignment/06_main.pdf
+exercises/06_assignment/06_main.tex
+
 
 # Distribution / packaging
 .Python
