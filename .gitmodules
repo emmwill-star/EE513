@@ -4,3 +4,6 @@
 [submodule "projects/02_project"]
 	path = projects/02_project
 	url = https://github.com/emmwill-star/EE513-project-02.git
+[submodule "projects/03_project"]
+	path = projects/03_project
+	url = https://github.com/emmwill-star/EE513-project-03.git

@@ -70,6 +70,14 @@ exercises/06_assignment/images/*.jpeg
 exercises/06_assignment/06_main.pdf
 exercises/06_assignment/06_main.tex
 
+exercises/07_assignment/images/*.png
+exercises/07_assignment/images/*.dng
+exercises/07_assignment/images/*.jpeg
+exercises/07_assignment/07_main.pdf
+exercises/07_assignment/07_main.tex
+
+*.data
+
 
 # Distribution / packaging
 .Python
