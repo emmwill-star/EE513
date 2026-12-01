@@ -23,7 +23,7 @@ dependencies = [
   "matplotlib>=3.9",
   "pandas>=2.2",
   "tqdm>=4.66",
-  "opencv-contrib-python>=5.0",
+  "opencv-contrib-python==5.0.0.93",
   "scikit-image>=0.24",
   "imageio>=2.35",
   "tifffile>=2024.8.30",
@@ -51,6 +51,7 @@ learning = [
   "onnxscript>=0.2",    # torch.onnx.export imports this; without it the export fails
   "onnxruntime>=1.19",  # running the exported model outside PyTorch, Project 2 Part C
   "gradio>=5.0",        # demo front ends for the Project 2 and 3 deliverables
+  "pillow-heif>=1.8.1",
 ]
 
 [tool.uv]
